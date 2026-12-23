@@ -1,0 +1,10 @@
+gba-emu.exe
+*.exe
+*.o
+*.out
+*.gba
+*.rom
+*.bin
+*.sav
+*.state
+build/

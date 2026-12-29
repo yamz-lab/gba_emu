@@ -35,5 +35,3 @@ now it's a desktop thing.
 - SWI HLE — implement the BIOS services in C instead of running BIOS code
 - Desktop frontend — SDL2 window, keyboard input, load a ROM from a file
 - MCU port — way off in the future
-
-## Layout

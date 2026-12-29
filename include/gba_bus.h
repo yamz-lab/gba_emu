@@ -13,7 +13,7 @@ int bus_load_rom (GbaBus *bus, const uint8_t *data, uint32_t size);
 int bus_load_bios(GbaBus *bus, const uint8_t *data, uint32_t size);
 
 /* addr is a full 32-bit GBA address (e.g. 0x02000000). */
-//static uint8_t  bus_read8 (GbaBus *bus, uint32_t addr);
+uint8_t  bus_read8 (GbaBus *bus, uint32_t addr);
 uint16_t bus_read16(GbaBus *bus, uint32_t addr);
 uint32_t bus_read32(GbaBus *bus, uint32_t addr);
 

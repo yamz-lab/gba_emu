@@ -6,16 +6,6 @@
 
 typedef struct GbaCpu GbaCpu;
 
-/*
-typedef enum
-{
-    SHIFT_LSL,
-    SHIFT_LSR,
-    SHIFT_ASR,
-    SHIFT_ROR
-} ShiftType_e;
-*/
-
 GbaCpu *cpu_create(GbaBus *bus);
 void    cpu_destroy(GbaCpu *cpu);
 void    cpu_reset(GbaCpu *cpu);

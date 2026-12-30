@@ -15,25 +15,54 @@ typedef enum
 #define REG_PC 15
 
 /* Private function declaration */
-static void cpu_execute_arm(GbaCpu *cpu, uint32_t instr); 
 static int cond_passes(uint32_t cpsr, uint32_t cond);
 static uint32_t barrel_shift(uint32_t value, ShiftType_e type, uint32_t amount,
                             int is_immediate, int old_carry, int *carry_out);
 static uint32_t read_reg(GbaCpu *cpu, int n); 
+
 static void set_flags(GbaCpu *cpu, uint32_t result, int carry, int overflow);
+static void set_nz_flags(GbaCpu *cpu, uint32_t result); 
+static void set_nzc_flags(GbaCpu *cpu, uint32_t result, int carry);
+
+static void cpu_execute_arm(GbaCpu *cpu, uint32_t instr); 
+
 static void exec_data_processing(GbaCpu *cpu, uint32_t instr);
 static void exec_branch(GbaCpu *cpu, uint32_t instr);
 static void exec_load_store(GbaCpu *cpu, uint32_t instr);
 static void exec_block_load_store(GbaCpu *cpu, uint32_t instr);
 static void exec_multiply(GbaCpu *cpu, uint32_t instr);
+static void exec_bx(GbaCpu *cpu, uint32_t instr);
 static void exec_swi(GbaCpu *cpu, uint32_t instr);
+static void exec_halfword_transfer(GbaCpu *cpu, uint32_t instr);
+
+static void cpu_execute_thumb(GbaCpu *cpu, uint16_t instr);
+
+static void thumb_shift(GbaCpu *cpu, uint16_t instr); /* Format 1 */
+static void thumb_add_sub(GbaCpu *cpu, uint16_t instr); /* Format 2 */
+static void thumb_imm_ops(GbaCpu *cpu, uint16_t instr); /* Format 3 */
+static void thumb_alu(GbaCpu *cpu, uint16_t instr); /* Format 4 */
+static void thumb_hi_reg_bx(GbaCpu *cpu, uint16_t instr); /* Format 5 */
+static void thumb_pc_load(GbaCpu *cpu, uint16_t instr); /* Format 6 */
+static void thumb_load_store_reg(GbaCpu *cpu, uint16_t instr); /* Format 7 & 8 */
+static void thumb_load_store_imm(GbaCpu *cpu, uint16_t instr); /* Format 9 */
+static void thumb_load_store_half(GbaCpu *cpu, uint16_t instr); /* Format 10 */ 
+static void thumb_sp_load_store(GbaCpu *cpu, uint16_t instr); /* Format 11 */
+static void thumb_load_addr(GbaCpu *cpu, uint16_t instr); /* Format 12 */ 
+static void thumb_add_sp(GbaCpu *cpu, uint16_t instr); /* Format 13 */
+static void thumb_push_pop(GbaCpu *cpu, uint16_t instr); /* Format 14 */
+static void thumb_ldm_stm(GbaCpu *cpu, uint16_t instr); /* Format 15 */
+static void thumb_cond_branch(GbaCpu *cpu, uint16_t instr); /* Format 16 */
+static void thumb_swi(GbaCpu *cpu, uint16_t instr); /* Format 17 */
+static void thumb_branch(GbaCpu *cpu, uint16_t instr); /* Format 18 */
+static void thumb_bl(GbaCpu *cpu, uint16_t instr); /* Format 19 */
+
 
 struct GbaCpu {
     GbaBus  *bus;
     uint32_t reg[16];
     uint32_t cpsr;
     uint32_t spsr;
-    int      thumb;     /* 0 = ARM, 1 = Thumb */
+    uint8_t  thumb;     /* 0 = ARM, 1 = Thumb */
     uint64_t cycles;
 };
 
@@ -100,7 +129,7 @@ void cpu_step(GbaCpu *cpu)
     if (cpu->thumb) 
     {
         uint16_t instr = cpu_fetch16(cpu);
-        (void)instr;   /* TODO: Thumb decode */
+        cpu_execute_thumb(cpu, instr);
     } 
     else
     {
@@ -122,9 +151,21 @@ static void cpu_execute_arm(GbaCpu *cpu, uint32_t instr)
     case 0:   /* bits 27-26 = 00 */
         if (((instr & 0x0FC00000u) == 0x00000000u)
             && ((instr & 0x000000F0u) == 0x00000090u))
+        {
             exec_multiply(cpu, instr);
+        }
+        else if ((instr & 0x0FFFFFF0u) == 0x012FFF10u)
+        {
+            exec_bx(cpu, instr);
+        }
+        else if ((instr & 0x0E000090u) == 0x00000090u)
+        {
+            exec_halfword_transfer(cpu, instr);
+        }
         else
+        {
             exec_data_processing(cpu, instr);
+        }
         break;
 
     case 1:   /* bits 27-26 = 01 — single data transfer */
@@ -262,16 +303,6 @@ static void exec_data_processing(GbaCpu *cpu, uint32_t instr)
     }
 }
 
-static uint32_t read_reg(GbaCpu *cpu, int n) 
-{
-    uint32_t v = cpu->reg[n & 0xF];
-    if ((n & 0xF) == 15)
-    { 
-        v += 4;   /* ARM PC+8 rule; fetch already added 4 */
-    }
-    return v;
-}
-
 static void exec_branch(GbaCpu *cpu, uint32_t instr) 
 {
     uint32_t L  = (instr >> 24) & 1u;          /* BL? */
@@ -400,13 +431,663 @@ static void exec_multiply(GbaCpu *cpu, uint32_t instr)
     }
 }
 
-/* Add BIOS support */
-static void exec_swi(GbaCpu *cpu, uint32_t instr) {
+static void exec_bx(GbaCpu *cpu, uint32_t instr) 
+{
+    uint32_t rn = instr & 0xFu;
+    uint32_t target = read_reg(cpu, rn);
+
+    if (target & 1u) 
+    {
+        cpu->thumb     = 1;
+        cpu->reg[15]   = target & ~1u;    /* clear bit 0 */
+    } 
+    else 
+    {
+        cpu->thumb     = 0;
+        cpu->reg[15]   = target & ~3u;    /* word-align */
+    }
+}
+
+static void exec_halfword_transfer(GbaCpu *cpu, uint32_t instr)
+{
+    uint32_t P      = (instr >> 24) & 1u;
+    uint32_t U      = (instr >> 23) & 1u;
+    uint32_t I      = (instr >> 22) & 1u;
+    uint32_t W      = (instr >> 21) & 1u;
+    uint32_t L      = (instr >> 20) & 1u;
+    uint32_t rn_idx = (instr >> 16) & 0xFu;
+    uint32_t rd_idx = (instr >> 12) & 0xFu;
+    uint32_t S      = (instr >> 6)  & 1u;
+    uint32_t H      = (instr >> 5)  & 1u;
+
+    /* S=0, H=0 is SWP/SWPB — not implemented yet */
+    if (S == 0 && H == 0) 
+    {
+        return;   /* TODO: SWP */
+    }
+
+    uint32_t rn = read_reg(cpu, rn_idx);
+    uint32_t offset;
+    if (I) 
+    {
+        /* immediate: 8-bit offset split across bits 11-8 (hi) and 3-0 (lo) */
+        offset = (((instr >> 8) & 0xFu) << 4) | (instr & 0xFu);
+    } 
+    else 
+    {
+        offset = read_reg(cpu, instr & 0xFu);   /* register offset, no shift */
+    }
+
+    //uint32_t base = U ? (rn + offset) : (rn - offset);
+    //uint32_t addr = P ? base : rn;
+    uint32_t base, addr;
+
+    if(U)
+    {
+        base = (rn + offset);
+    }
+    else
+    {
+        base = (rn - offset);
+    }
+
+    if(P)
+    {
+        addr = base;
+    }
+    else
+    {
+        addr = rn;
+    }
+
+    if (L) 
+    {
+        uint32_t val;
+        if (H) 
+        {
+            val = bus_read16(cpu->bus, addr);
+            if (S) val = (uint32_t)(int32_t)(int16_t)val;   /* LDRSH */
+        } 
+        else 
+        {
+            val = (uint32_t)bus_read8(cpu->bus, addr);
+            if (S) val = (uint32_t)(int32_t)(int8_t)val;    /* LDRSB */
+        }
+        cpu->reg[rd_idx] = val;   /* TODO: rd==15 is a branch */
+    } 
+    else 
+    {
+        /* STRH (S must be 0, H must be 1) */
+        bus_write16(cpu->bus, addr, (uint16_t)read_reg(cpu, rd_idx));
+    }
+
+    if (!P || W) 
+    {
+        cpu->reg[rn_idx] = base;   /* write-back */
+    }
+}
+
+/* Add BIOS support functions */
+static void exec_swi(GbaCpu *cpu, uint32_t instr) 
+{
     /* TODO: jump to 0x00000008, save CPSR to SPSR_svc, switch mode.
      * Needs BIOS, which isn't loaded yet. For now: halt the CPU. */
     uint32_t swi_num = instr & 0x00FFFFFFu;
     (void)swi_num;
     cpu->reg[15] -= 4;   /* undo fetch advance — stop on this instruction */
+}
+
+static void cpu_execute_thumb(GbaCpu *cpu, uint16_t instr) 
+{
+    uint16_t top = instr >> 13;   /* bits 15-13: 0..7 */
+
+    switch (top) 
+    {
+    case 0:   /* 000 — formats 1 and 2 */
+        if ((instr & 0x1800u) == 0x1800u)
+            thumb_add_sub(cpu, instr);      /* format 2 */
+        else
+            thumb_shift(cpu, instr);         /* format 1 */
+        return;
+
+    case 1:   /* 001 — format 3 */
+        thumb_imm_ops(cpu, instr);
+        return;
+
+    case 2:   /* 010 */
+        if ((instr & 0xFC00u) == 0x4000u)
+            thumb_alu(cpu, instr);           /* format 4 */
+        else if ((instr & 0xFC00u) == 0x4400u)
+            thumb_hi_reg_bx(cpu, instr);     /* format 5 */ 
+        else if ((instr & 0xF800u) == 0x4800u)
+            thumb_pc_load(cpu, instr);       /* format 6 */ 
+        else
+            thumb_load_store_reg(cpu, instr); /* formats 7/8 */
+        return;
+
+    case 3:   /* 011 — format 9 */
+        thumb_load_store_imm(cpu, instr);
+        return;
+
+    case 4:   /* 100 — formats 10 and 11 */
+        if ((instr & 0x1000u) == 0x1000u)
+            thumb_sp_load_store(cpu, instr);   /* format 11 */
+        else
+            thumb_load_store_half(cpu, instr); /* format 10 */
+        return;
+
+    case 5:   /* 101 — formats 12 and 13 */
+        if ((instr & 0xF000u) == 0xA000u)
+            thumb_load_addr(cpu, instr);     /* format 12 */
+        else
+            thumb_add_sp(cpu, instr);        /* format 13 */
+        return;
+
+    case 6:   /* 110 — formats 14, 15, 16, 17 */
+        if ((instr & 0xFE00u) == 0xB400u || (instr & 0xFE00u) == 0xBC00u)
+            thumb_push_pop(cpu, instr);      /* format 14 */
+        else if ((instr & 0xF000u) == 0xC000u)
+            thumb_ldm_stm(cpu, instr);       /* format 15 */
+        else if ((instr & 0xF000u) == 0xD000u)
+            thumb_cond_branch(cpu, instr);   /* format 16 */
+        else
+            thumb_swi(cpu, instr);           /* format 17 (0xDF) */
+        return;
+
+    case 7:   /* 111 — formats 18 and 19 */
+        if ((instr & 0xF800u) == 0xE000u)
+            thumb_branch(cpu, instr);        /* format 18 */
+        else
+            thumb_bl(cpu, instr);            /* format 19 */
+        return;
+    }
+}
+
+static uint32_t thumb_add(uint32_t a, uint32_t b, int carry_in,
+                          int *c_out, int *v_out) {
+    uint64_t s = (uint64_t)a + (uint64_t)b + (uint64_t)carry_in;
+    *c_out = (int)((s >> 32) & 1u);
+    *v_out = (int)((~(a ^ b) & (a ^ (uint32_t)s)) >> 31) & 1;
+    return (uint32_t)s;
+}
+
+static uint32_t thumb_sub(uint32_t a, uint32_t b, int carry_in,
+                          int *c_out, int *v_out) {
+    uint64_t s = (uint64_t)a + (uint64_t)(~b) + (uint64_t)carry_in;
+    *c_out = (int)((s >> 32) & 1u);
+    *v_out = (int)(((a ^ b) & (a ^ (uint32_t)s)) >> 31) & 1;
+    return (uint32_t)s;
+}
+
+static uint32_t popcount8(uint32_t v) {
+    uint32_t c = 0;
+    while (v) { c += v & 1u; v >>= 1; }
+    return c;
+}
+
+/* ---------- Format 1: move shifted register ---------- */
+
+static void thumb_shift(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t op      = (instr >> 11) & 3u;   /* 0=LSL 1=LSR 2=ASR */
+    uint32_t offset5 = (instr >> 6) & 0x1Fu;
+    uint32_t rs      = (instr >> 3) & 7u;
+    uint32_t rd      = instr & 7u;
+    int old_c = (int)((cpu->cpsr >> 29) & 1u);
+    int c;
+
+    uint32_t result = barrel_shift(cpu->reg[rs], (ShiftType_e)op, offset5,
+                                   1, old_c, &c);
+    cpu->reg[rd] = result;
+    set_nzc_flags(cpu, result, c);
+}
+
+/* ---------- Format 2: add/subtract ---------- */
+
+static void thumb_add_sub(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t I        = (instr >> 10) & 1u;
+    uint32_t op       = (instr >> 9) & 1u;   /* 0=ADD 1=SUB */
+    uint32_t rn_off   = (instr >> 6) & 7u;
+    uint32_t rs       = (instr >> 3) & 7u;
+    uint32_t rd       = instr & 7u;
+
+    uint32_t a = cpu->reg[rs];
+    uint32_t b = I ? rn_off : cpu->reg[rn_off];
+    int c, v;
+    uint32_t result = op ? thumb_sub(a, b, 1, &c, &v)
+                         : thumb_add(a, b, 0, &c, &v);
+
+    cpu->reg[rd] = result;
+    set_flags(cpu, result, c, v);
+}
+
+/* ---------- Format 3: move/compare/add/subtract immediate ---------- */
+
+static void thumb_imm_ops(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t op  = (instr >> 11) & 3u;   /* 0=MOV 1=CMP 2=ADD 3=SUB */
+    uint32_t rd  = (instr >> 8) & 7u;
+    uint32_t imm = instr & 0xFFu;
+    int c, v;
+    uint32_t result;
+
+    switch (op) {
+    case 0:  /* MOV */
+        cpu->reg[rd] = imm;
+        set_nz_flags(cpu, imm);
+        break;
+    case 1:  /* CMP */
+        result = thumb_sub(cpu->reg[rd], imm, 1, &c, &v);
+        set_flags(cpu, result, c, v);
+        break;
+    case 2:  /* ADD */
+        result = thumb_add(cpu->reg[rd], imm, 0, &c, &v);
+        cpu->reg[rd] = result;
+        set_flags(cpu, result, c, v);
+        break;
+    case 3:  /* SUB */
+        result = thumb_sub(cpu->reg[rd], imm, 1, &c, &v);
+        cpu->reg[rd] = result;
+        set_flags(cpu, result, c, v);
+        break;
+    }
+}
+
+/* ---------- Format 4: ALU operations ---------- */
+
+static void thumb_alu(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t op = (instr >> 6) & 0xFu;
+    uint32_t rs = (instr >> 3) & 7u;
+    uint32_t rd = instr & 7u;
+    uint32_t a = cpu->reg[rd];
+    uint32_t b = cpu->reg[rs];
+    int old_c = (int)((cpu->cpsr >> 29) & 1u);
+    int c = old_c, v = 0;
+    uint32_t result = 0;
+    int write_rd = 1;
+
+    switch (op) {
+    case 0x0: result = a & b; set_nz_flags(cpu, result); break;             /* AND */
+    case 0x1: result = a ^ b; set_nz_flags(cpu, result); break;             /* EOR */
+    case 0x2: result = barrel_shift(a, SHIFT_LSL, b & 0xFFu, 0, old_c, &c);
+              set_nzc_flags(cpu, result, c); break;                         /* LSL */
+    case 0x3: result = barrel_shift(a, SHIFT_LSR, b & 0xFFu, 0, old_c, &c);
+              set_nzc_flags(cpu, result, c); break;                         /* LSR */
+    case 0x4: result = barrel_shift(a, SHIFT_ASR, b & 0xFFu, 0, old_c, &c);
+              set_nzc_flags(cpu, result, c); break;                         /* ASR */
+    case 0x5: result = thumb_add(a, b, old_c, &c, &v);
+              set_flags(cpu, result, c, v); break;                          /* ADC */
+    case 0x6: result = thumb_sub(a, b, old_c, &c, &v);
+              set_flags(cpu, result, c, v); break;                          /* SBC */
+    case 0x7: result = barrel_shift(a, SHIFT_ROR, b & 0xFFu, 0, old_c, &c);
+              set_nzc_flags(cpu, result, c); break;                         /* ROR */
+    case 0x8: result = a & b; set_nz_flags(cpu, result); write_rd = 0; break; /* TST */
+    case 0x9: result = thumb_sub(0, b, 1, &c, &v);
+              set_flags(cpu, result, c, v); break;                          /* NEG */
+    case 0xA: result = thumb_sub(a, b, 1, &c, &v);
+              set_flags(cpu, result, c, v); write_rd = 0; break;            /* CMP */
+    case 0xB: result = thumb_add(a, b, 0, &c, &v);
+              set_flags(cpu, result, c, v); write_rd = 0; break;            /* CMN */
+    case 0xC: result = a | b; set_nz_flags(cpu, result); break;             /* ORR */
+    case 0xD: result = a * b; set_nz_flags(cpu, result); break;             /* MUL */
+    case 0xE: result = a & ~b; set_nz_flags(cpu, result); break;            /* BIC */
+    case 0xF: result = ~b; set_nz_flags(cpu, result); break;                /* MVN */
+    }
+
+    if (write_rd) cpu->reg[rd] = result;
+}
+
+/* ---------- Format 5: hi register ops / BX ---------- */
+
+static void thumb_hi_reg_bx(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t op = (instr >> 8) & 3u;
+    uint32_t H1 = (instr >> 7) & 1u;
+    uint32_t H2 = (instr >> 6) & 1u;
+    uint32_t rs = (H2 << 3) | ((instr >> 3) & 7u);
+    uint32_t rd = (H1 << 3) | (instr & 7u);
+
+    switch (op) {
+    case 0:  /* ADD */
+        cpu->reg[rd] += read_reg(cpu, rs);
+        break;
+    case 1:  /* CMP */
+        {
+            int c, v;
+            uint32_t result = thumb_sub(read_reg(cpu, rd), read_reg(cpu, rs), 1, &c, &v);
+            set_flags(cpu, result, c, v);
+        }
+        break;
+    case 2:  /* MOV */
+        cpu->reg[rd] = read_reg(cpu, rs);
+        break;
+    case 3:  /* BX */
+        {
+            uint32_t target = read_reg(cpu, rs);
+            if (target & 1u) {
+                cpu->thumb     = 1u;
+                cpu->reg[15]   = target & ~1u;
+            } else {
+                cpu->thumb     = 0u;
+                cpu->reg[15]   = target & ~3u;
+            }
+        }
+        break;
+    }
+}
+
+/* ---------- Format 6: PC-relative load ---------- */
+
+static void thumb_pc_load(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t rd      = (instr >> 8) & 7u;
+    uint32_t offset8 = instr & 0xFFu;
+    uint32_t addr    = (read_reg(cpu, 15) & ~3u) + (offset8 << 2);
+    cpu->reg[rd] = bus_read32(cpu->bus, addr);
+}
+
+/* ---------- Formats 7 & 8: load/store with register offset ---------- */
+
+static void thumb_load_store_reg(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t b11 = (instr >> 11) & 1u;
+    uint32_t b10 = (instr >> 10) & 1u;
+    uint32_t b9  = (instr >> 9) & 1u;
+    uint32_t ro  = (instr >> 6) & 7u;
+    uint32_t rb  = (instr >> 3) & 7u;
+    uint32_t rd  = instr & 7u;
+    uint32_t addr = cpu->reg[rb] + cpu->reg[ro];
+
+    if (b9 == 0) 
+    {
+        /* Format 7: LDR/STR/LDRB/STRB */
+        uint32_t L = b11, B = b10;
+        if (L) 
+        {
+            if (B) 
+                cpu->reg[rd] = bus_read8(cpu->bus, addr);
+            else   
+                cpu->reg[rd] = bus_read32(cpu->bus, addr);
+        } 
+        else 
+        {
+            if (B) 
+                bus_write8(cpu->bus, addr, (uint8_t)cpu->reg[rd]);
+            else   
+                bus_write32(cpu->bus, addr, cpu->reg[rd]);
+        }
+    } 
+    else 
+    {
+        /* Format 8: STRH/LDRSB/LDRH/LDRSH */
+        uint32_t H = b11, S = b10;
+        if (H == 0 && S == 0) 
+        {
+            bus_write16(cpu->bus, addr, (uint16_t)cpu->reg[rd]);
+        } 
+        else if (H == 0 && S == 1) 
+        {
+            cpu->reg[rd] = (uint32_t)(int32_t)(int8_t)bus_read8(cpu->bus, addr);
+        } 
+        else if (H == 1 && S == 0) 
+        {
+            cpu->reg[rd] = bus_read16(cpu->bus, addr);
+        } 
+        else 
+        {
+            cpu->reg[rd] = (uint32_t)(int32_t)(int16_t)bus_read16(cpu->bus, addr);
+        }
+    }
+}
+
+/* ---------- Format 9: load/store with immediate offset ---------- */
+
+static void thumb_load_store_imm(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t B       = (instr >> 12) & 1u;
+    uint32_t L       = (instr >> 11) & 1u;
+    uint32_t offset5 = (instr >> 6) & 0x1Fu;
+    uint32_t rb      = (instr >> 3) & 7u;
+    uint32_t rd      = instr & 7u;
+    uint32_t offset  = B ? offset5 : (offset5 << 2);
+    uint32_t addr    = cpu->reg[rb] + offset;
+
+    if (L) {
+        if (B) cpu->reg[rd] = bus_read8(cpu->bus, addr);
+        else   cpu->reg[rd] = bus_read32(cpu->bus, addr);
+    } else {
+        if (B) bus_write8(cpu->bus, addr, (uint8_t)cpu->reg[rd]);
+        else   bus_write32(cpu->bus, addr, cpu->reg[rd]);
+    }
+}
+
+/* ---------- Format 10: load/store halfword ---------- */
+
+static void thumb_load_store_half(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t L       = (instr >> 11) & 1u;
+    uint32_t offset5 = (instr >> 6) & 0x1Fu;
+    uint32_t rb      = (instr >> 3) & 7u;
+    uint32_t rd      = instr & 7u;
+    uint32_t addr    = cpu->reg[rb] + (offset5 << 1);
+
+    if (L) 
+    {
+        cpu->reg[rd] = bus_read16(cpu->bus, addr);
+    }
+    else   
+    {
+        bus_write16(cpu->bus, addr, (uint16_t)cpu->reg[rd]);
+    }
+}
+
+/* ---------- Format 11: SP-relative load/store ---------- */
+
+static void thumb_sp_load_store(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t L       = (instr >> 11) & 1u;
+    uint32_t rd      = (instr >> 8) & 7u;
+    uint32_t offset8 = instr & 0xFFu;
+    uint32_t addr    = cpu->reg[13] + (offset8 << 2);
+
+    if (L)
+    { 
+        cpu->reg[rd] = bus_read32(cpu->bus, addr);
+    }
+    else
+    {
+        bus_write32(cpu->bus, addr, cpu->reg[rd]);
+    }
+}
+
+/* ---------- Format 12: load address ---------- */
+
+static void thumb_load_addr(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t SP      = (instr >> 11) & 1u;
+    uint32_t rd      = (instr >> 8) & 7u;
+    uint32_t offset8 = instr & 0xFFu;
+    //uint32_t base    = SP ? cpu->reg[13] : (read_reg(cpu, 15) & ~3u);
+    uint32_t base;
+
+    if(SP)
+    {
+        base = cpu->reg[13];
+    }
+    else
+    {
+        base = (read_reg(cpu, 15) & ~3u);
+    }
+
+    cpu->reg[rd] = base + (offset8 << 2);
+}
+
+/* ---------- Format 13: add offset to SP ---------- */
+
+static void thumb_add_sp(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t S       = (instr >> 7) & 1u;
+    uint32_t offset7 = instr & 0x7Fu;
+    uint32_t delta   = offset7 << 2;
+
+    if (S) 
+    {
+        cpu->reg[13] -= delta;
+    }
+    else
+    {   
+        cpu->reg[13] += delta;
+    }
+}
+
+/* ---------- Format 14: push/pop registers ---------- */
+
+static void thumb_push_pop(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t L       = (instr >> 11) & 1u;   /* 0=PUSH 1=POP */
+    uint32_t R       = (instr >> 8) & 1u;    /* LR for PUSH, PC for POP */
+    uint32_t reglist = instr & 0xFFu;
+
+    if (L == 0) 
+    {
+        /* PUSH */
+        uint32_t count = popcount8(reglist) + R;
+        cpu->reg[13] -= count * 4u;
+        uint32_t addr = cpu->reg[13];
+        for (int i = 0; i < 8; i++) 
+        {
+            if (reglist & (1u << i)) 
+            {
+                bus_write32(cpu->bus, addr, cpu->reg[i]);
+                addr += 4u;
+            }
+        }
+        if (R) bus_write32(cpu->bus, addr, cpu->reg[14]);
+    } 
+    else 
+    {
+        /* POP */
+        uint32_t addr = cpu->reg[13];
+        for (int i = 0; i < 8; i++) 
+        {
+            if (reglist & (1u << i)) 
+            {
+                cpu->reg[i] = bus_read32(cpu->bus, addr);
+                addr += 4u;
+            }
+        }
+        if (R) 
+        {
+            cpu->reg[15] = bus_read32(cpu->bus, addr) & ~1u;
+            addr += 4u;
+        }
+        cpu->reg[13] = addr;
+    }
+}
+
+/* ---------- Format 15: multiple load/store ---------- */
+
+static void thumb_ldm_stm(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t L       = (instr >> 11) & 1u;
+    uint32_t rb      = (instr >> 8) & 7u;
+    uint32_t reglist = instr & 0xFFu;
+    uint32_t addr    = cpu->reg[rb];
+
+    if (L) 
+    {
+        for (int i = 0; i < 8; i++) 
+        {
+            if (reglist & (1u << i)) 
+            {
+                cpu->reg[i] = bus_read32(cpu->bus, addr);
+                addr += 4u;
+            }
+        }
+    } 
+    else 
+    {
+        for (int i = 0; i < 8; i++) 
+        {
+            if (reglist & (1u << i)) 
+            {
+                bus_write32(cpu->bus, addr, cpu->reg[i]);
+                addr += 4u;
+            }
+        }
+    }
+    cpu->reg[rb] = addr;
+}
+
+/* ---------- Format 16: conditional branch ---------- */
+
+static void thumb_cond_branch(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t cond    = (instr >> 8) & 0xFu;
+    uint32_t offset8 = instr & 0xFFu;
+
+    if (cond_passes(cpu->cpsr, cond)) 
+    {
+        int32_t off = (int32_t)(int8_t)offset8;
+        cpu->reg[15] += 2u + (uint32_t)(off * 2);
+    }
+}
+
+/* ---------- Format 17: software interrupt ---------- */
+
+static void thumb_swi(GbaCpu *cpu, uint16_t instr) 
+{
+    (void)instr;
+    cpu->reg[15] -= 2u;   /* undo fetch — halt on this instruction */
+}
+
+/* ---------- Format 18: unconditional branch ---------- */
+
+static void thumb_branch(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t offset11 = instr & 0x7FFu;
+    int32_t off = (int32_t)(offset11 << 21) >> 21;   /* sign-extend 11 bits */
+    cpu->reg[15] += 2u + (uint32_t)(off * 2);
+}
+
+/* ---------- Format 19: long branch with link ---------- */
+
+static void thumb_bl(GbaCpu *cpu, uint16_t instr) 
+{
+    uint32_t H        = (instr >> 11) & 1u;
+    uint32_t offset11 = instr & 0x7FFu;
+
+    if (H == 0) 
+    {
+        int32_t off = (int32_t)(offset11 << 21) >> 21;
+        cpu->reg[14] = cpu->reg[15] + 2u + (uint32_t)(off << 12);
+    } 
+    else 
+    {
+        uint32_t target = cpu->reg[14] + (offset11 << 1);
+        cpu->reg[14] = cpu->reg[15] | 1u;   /* return address with Thumb bit */
+        cpu->reg[15] = target & ~1u;
+    }
+}
+
+static uint32_t read_reg(GbaCpu *cpu, int n) 
+{
+    uint32_t v = cpu->reg[n & 0xF];
+    if ((n & 0xF) == 15)
+    { 
+        /* Determine the CPU mode */
+        if(cpu->thumb)
+        {
+            v+= 2u;
+        }
+        else 
+        {
+            v+= 4u;
+        }
+    }
+    return v;
 }
 
 static int cond_passes(uint32_t cpsr, uint32_t cond) 
@@ -537,4 +1218,24 @@ static void set_flags(GbaCpu *cpu, uint32_t result, int carry, int overflow)
         cpsr |= 0x10000000u;   /* V: from overflow    */
 
     cpu->cpsr = cpsr;
+}
+
+static void set_nz_flags(GbaCpu *cpu, uint32_t result) 
+{
+    cpu->cpsr &= ~0xC0000000u;
+    if (result & 0x80000000u) 
+        cpu->cpsr |= 0x80000000u;
+    if (result == 0u)         
+        cpu->cpsr |= 0x40000000u;
+}
+
+static void set_nzc_flags(GbaCpu *cpu, uint32_t result, int carry) 
+{
+    cpu->cpsr &= ~0xE0000000u;
+    if (result & 0x80000000u) 
+        cpu->cpsr |= 0x80000000u;
+    if (result == 0u)         
+        cpu->cpsr |= 0x40000000u;
+    if (carry)                
+        cpu->cpsr |= 0x20000000u;
 }

@@ -24,5 +24,4 @@ void ppu_tick(GbaPpu *ppu, GbaBus *bus, uint32_t cycles);
 
 void gba_run_frame(GbaCpu *cpu, GbaBus *bus, GbaPpu *ppu);
 
-
 #endif /* GBA_PPU_H */

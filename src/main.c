@@ -19,6 +19,98 @@ static void write_ppm(const char *path, const uint16_t *fb, int w, int h) {
     fclose(f);
 }
 
+static void test_swi_div(void) {
+    static const uint32_t rom[] = {
+        0xE3A0000Au,   /* MOV R0, #10 */
+        0xE3A01003u,   /* MOV R1, #3  */
+        0xEF060000u,   /* SWI 0x060000 (Div) */
+        0xEAFFFFFEu,
+    };
+
+    GbaBus *bus = bus_create();
+    GbaCpu *cpu = cpu_create(bus);
+    assert(bus && cpu);
+    assert(bus_load_rom(bus, (const uint8_t *)rom, sizeof(rom)) == 0);
+
+    for (int i = 0; i < 3; i++) cpu_step(cpu);
+
+    printf("SWI Div: R0=%u (expect 3), R1=%u (expect 1)\n",
+           cpu_get_reg(cpu, 0), cpu_get_reg(cpu, 1));
+    assert(cpu_get_reg(cpu, 0) == 3u);
+    assert(cpu_get_reg(cpu, 1) == 1u);
+
+    cpu_destroy(cpu);
+    bus_destroy(bus);
+}
+
+static void test_swi_cpuset(void) {
+    //static const uint32_t rom[] = {
+    //    0xE3A00000u,        /* MOV R0, #0x02000000  -> not possible as imm */
+    //    /* Better: use a literal pool. Or set registers via cpu_set_reg. */
+    //    0xEF0B0000u,        /* SWI 0x0B */
+    //    0xEAFFFFFEu,
+    //};
+
+    GbaBus *bus = bus_create();
+    GbaCpu *cpu = cpu_create(bus);
+    assert(bus && cpu);
+
+    /* Skip the MOVs — just set registers directly, then run SWI. */
+    cpu_set_reg(cpu, 0, 0x02000000u);   /* src = EWRAM */
+    cpu_set_reg(cpu, 1, 0x02000100u);   /* dst = EWRAM + 0x100 */
+    cpu_set_reg(cpu, 2, 0x04000004u);   /* count=4, word=1 (32-bit), fill=0 */
+
+    bus_write32(bus, 0x02000000u, 0xDEADBEEFu);
+    bus_write32(bus, 0x02000004u, 0xCAFEBABEu);
+
+    /* Replace ROM with just the SWI + infinite loop */
+    static const uint32_t swi_rom[] = {
+        0xEF0B0000u,
+        0xEAFFFFFEu,
+    };
+    bus_load_rom(bus, (const uint8_t *)swi_rom, sizeof(swi_rom));
+
+    cpu_step(cpu);   /* SWI */
+
+    printf("SWI CpuSet: dst[0]=0x%08X (expect DEADBEEF), dst[1]=0x%08X (expect CAFEBABE)\n",
+           bus_read32(bus, 0x02000100u), bus_read32(bus, 0x02000104u));
+    assert(bus_read32(bus, 0x02000100u) == 0xDEADBEEFu);
+    assert(bus_read32(bus, 0x02000104u) == 0xCAFEBABEu);
+
+    cpu_destroy(cpu);
+    bus_destroy(bus);
+}
+
+static void test_swi_cpufastset(void) {
+    GbaBus *bus = bus_create();
+    GbaCpu *cpu = cpu_create(bus);
+    assert(bus && cpu);
+
+    static const uint32_t swi_rom[] = {
+        0xEF0C0000u,   /* SWI 0x0C (CpuFastSet) */
+        0xEAFFFFFEu,
+    };
+    bus_load_rom(bus, (const uint8_t *)swi_rom, sizeof(swi_rom));
+
+    /* Set up: copy 8 words from EWRAM[0..32] to EWRAM[0x100..0x120] */
+    cpu_set_reg(cpu, 0, 0x02000000u);   /* src */
+    cpu_set_reg(cpu, 1, 0x02000100u);   /* dst */
+    cpu_set_reg(cpu, 2, 8u);            /* count = 8 words, no fill */
+
+    for (int i = 0; i < 8; i++)
+        bus_write32(bus, 0x02000000u + (uint32_t)i * 4u, 0xA0000000u + (uint32_t)i);
+
+    cpu_step(cpu);
+
+    printf("SWI CpuFastSet: dst[0]=0x%08X (expect A0000000), dst[7]=0x%08X (expect A0000007)\n",
+           bus_read32(bus, 0x02000100u), bus_read32(bus, 0x0200011Cu));
+    assert(bus_read32(bus, 0x02000100u) == 0xA0000000u);
+    assert(bus_read32(bus, 0x0200011Cu) == 0xA0000007u);
+
+    cpu_destroy(cpu);
+    bus_destroy(bus);
+}
+
 static void test_ppu_vcount_progress(void) {
     GbaBus *bus = bus_create();
     GbaPpu *ppu = ppu_create();
@@ -483,6 +575,10 @@ int main(void) {
     test_ppu_mode0_scroll();
     test_ppu_vcount_progress();
     test_gba_run_frame();
+
+    test_swi_div();
+    test_swi_cpuset();
+    test_swi_cpufastset();
     
     printf("all tests passed\n");
     return 0;

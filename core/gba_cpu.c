@@ -56,6 +56,11 @@ static void thumb_swi(GbaCpu *cpu, uint16_t instr); /* Format 17 */
 static void thumb_branch(GbaCpu *cpu, uint16_t instr); /* Format 18 */
 static void thumb_bl(GbaCpu *cpu, uint16_t instr); /* Format 19 */
 
+static void swi_div(GbaCpu *cpu);
+static void swi_cpuset(GbaCpu *cpu);
+static void swi_cpufastset(GbaCpu *cpu);
+static void swi_halt(GbaCpu *cpu);
+static void swi_vblank_intr_wait(GbaCpu *cpu);
 
 struct GbaCpu {
     GbaBus  *bus;
@@ -530,11 +535,31 @@ static void exec_halfword_transfer(GbaCpu *cpu, uint32_t instr)
 /* Add BIOS support functions */
 static void exec_swi(GbaCpu *cpu, uint32_t instr) 
 {
-    /* TODO: jump to 0x00000008, save CPSR to SPSR_svc, switch mode.
-     * Needs BIOS, which isn't loaded yet. For now: halt the CPU. */
-    uint32_t swi_num = instr & 0x00FFFFFFu;
-    (void)swi_num;
-    cpu->reg[15] -= 4;   /* undo fetch advance — stop on this instruction */
+    uint32_t num = cpu->thumb
+                 ? (instr & 0xFFu)
+                 : ((instr >> 16) & 0xFFu);
+
+    switch (num) 
+    {
+    case 0x02: 
+        swi_halt(cpu);              
+        break;
+    case 0x05: 
+        swi_vblank_intr_wait(cpu);  
+        break;
+    case 0x06: 
+        swi_div(cpu);               
+        break;
+    case 0x0B: 
+        swi_cpuset(cpu);            
+        break;
+    case 0x0C: 
+        swi_cpufastset(cpu);        
+        break;
+    default:
+        cpu->reg[15] -= cpu->thumb ? 2u : 4u;   /* halt on unknown SWI */
+        break;
+    }    
 }
 
 static void cpu_execute_thumb(GbaCpu *cpu, uint16_t instr) 
@@ -1039,8 +1064,7 @@ static void thumb_cond_branch(GbaCpu *cpu, uint16_t instr)
 
 static void thumb_swi(GbaCpu *cpu, uint16_t instr) 
 {
-    (void)instr;
-    cpu->reg[15] -= 2u;   /* undo fetch — halt on this instruction */
+    exec_swi(cpu, (uint32_t)instr);
 }
 
 /* ---------- Format 18: unconditional branch ---------- */
@@ -1070,6 +1094,75 @@ static void thumb_bl(GbaCpu *cpu, uint16_t instr)
         cpu->reg[14] = cpu->reg[15] | 1u;   /* return address with Thumb bit */
         cpu->reg[15] = target & ~1u;
     }
+}
+
+/* SWI functions */
+static void swi_div(GbaCpu *cpu) 
+{
+    int32_t num = (int32_t)cpu->reg[0];
+    int32_t den = (int32_t)cpu->reg[1];
+    if (den == 0) 
+    {              
+        /* real BIOS returns specific magic values */
+        cpu->reg[0] = 0;
+        cpu->reg[1] = (num < 0) ? 1u : (uint32_t)-1;
+        return;
+    }
+    cpu->reg[0] = (uint32_t)(num / den);   /* quotient  */
+    cpu->reg[1] = (uint32_t)(num % den);   /* remainder */
+}
+
+static void swi_cpuset(GbaCpu *cpu) 
+{
+    uint32_t src = cpu->reg[0];
+    uint32_t dst = cpu->reg[1];
+    uint32_t info = cpu->reg[2];
+    uint32_t count = info & 0x1FFFFFu;
+    int fill   = (info >> 24) & 1u;
+    int word   = (info >> 26) & 1u;
+
+    for (uint32_t i = 0; i < count; i++) 
+    {
+        uint32_t val = word ? bus_read32(cpu->bus, src)
+                            : bus_read16(cpu->bus, src);
+        if (word) bus_write32(cpu->bus, dst, val);
+        else      bus_write16(cpu->bus, dst, (uint16_t)val);
+        if (!fill) src += word ? 4 : 2;
+        dst += word ? 4 : 2;
+    }
+}
+
+/* SWI 0x0C — CpuFastSet: fast 32-bit copy or fill.
+ * R0 = source, R1 = dest, R2 = count_words | (fill<<24) */
+static void swi_cpufastset(GbaCpu *cpu) 
+{
+    uint32_t src   = cpu->reg[0];
+    uint32_t dst   = cpu->reg[1];
+    uint32_t info  = cpu->reg[2];
+    uint32_t count = info & 0x1FFFFFu;
+    int fill = (int)((info >> 24) & 1u);
+
+    for (uint32_t i = 0; i < count; i++) 
+    {
+        uint32_t val = bus_read32(cpu->bus, src);
+        bus_write32(cpu->bus, dst, val);
+        if (!fill) src += 4u;
+        dst += 4u;
+    }
+}
+
+/* SWI 0x02 — Halt: sleep until next interrupt.
+ * Without IRQ, the game will spin on DISPSTAT anyway. TODO when IRQ lands. */
+static void swi_halt(GbaCpu *cpu) 
+{
+    (void)cpu;
+}
+
+/* SWI 0x05 — VBlankIntrWait: wait for VBlank IRQ.
+ * Needs IRQ + IE/IF/IME. Rewind PC to stay here (visible halt). */
+static void swi_vblank_intr_wait(GbaCpu *cpu) 
+{
+    cpu->reg[15] -= cpu->thumb ? 2u : 4u;
 }
 
 static uint32_t read_reg(GbaCpu *cpu, int n) 

@@ -4,6 +4,9 @@
 #include "gba_memory.h"
 #include "platform.h"
 
+static uint32_t vram_offset(uint32_t addr);
+static void vram_write(GbaBus *bus, uint32_t addr, uint32_t val, int n);
+
 struct GbaBus {
     uint8_t *bios;       /* 16 KB  */
     uint8_t *ewram;      /* 256 KB */
@@ -69,6 +72,22 @@ static uint32_t next_pow2(uint32_t v) {
     return v + 1;
 }
 
+/* VRAM: 96 KB at 0x06000000-0x06017FFF. The last 32 KB of the 128 KB window
+ * (0x06018000-0x0601FFFF) mirrors the first 32 KB. */
+static uint32_t vram_offset(uint32_t addr) 
+{
+    uint32_t off = addr & 0x1FFFFu;              /* 128 KB window */
+    if (off >= GBA_VRAM_SIZE) 
+        off -= GBA_VRAM_SIZE;  /* 0x18000 → 0x0000 */
+    return off;
+}
+
+static void vram_write(GbaBus *bus, uint32_t addr, uint32_t val, int n) 
+{
+    for (int i = 0; i < n; i++)
+        bus->vram[vram_offset(addr + i)] = (uint8_t)((val >> (8 * i)) & 0xFF);
+}
+
 uint8_t bus_read8(GbaBus *bus, uint32_t addr)
 {
     switch (addr >> 24) {
@@ -77,7 +96,7 @@ uint8_t bus_read8(GbaBus *bus, uint32_t addr)
     case 0x03: return bus->iwram[addr & 0x7FFF];       /* 32 KB  */
     case 0x04: return bus->io[addr & 0x3FF];           /* 1 KB   */
     case 0x05: return bus->palette[addr & 0x3FF];      /* 1 KB   */
-    case 0x06: return bus->vram[addr & 0x1FFFF];       /* 128 KB window */
+    case 0x06: return bus->vram[vram_offset(addr)];       /* 128 KB window */
     case 0x07: return bus->oam[addr & 0x3FF];          /* 1 KB   */
     case 0x08: case 0x09: case 0x0A: case 0x0B:
     case 0x0C: case 0x0D:
@@ -148,7 +167,7 @@ static void write_bytes(uint8_t *buf, uint32_t addr, uint32_t mask,
 void bus_write16(GbaBus *bus, uint32_t addr, uint16_t val) {
     switch (addr >> 24) {
     case 0x05: write_bytes(bus->palette, addr, 0x3FF,   val, 2); break;
-    case 0x06: write_bytes(bus->vram,    addr, 0x1FFFF, val, 2); break;
+    case 0x06: vram_write(bus, addr, val, 2); break;
     default:
         bus_write8(bus, addr,     (uint8_t)(val & 0xFF));
         bus_write8(bus, addr + 1, (uint8_t)(val >> 8));
@@ -159,7 +178,7 @@ void bus_write16(GbaBus *bus, uint32_t addr, uint16_t val) {
 void bus_write32(GbaBus *bus, uint32_t addr, uint32_t val) {
     switch (addr >> 24) {
     case 0x05: write_bytes(bus->palette, addr, 0x3FF,   val, 4); break;
-    case 0x06: write_bytes(bus->vram,    addr, 0x1FFFF, val, 4); break;
+    case 0x06: vram_write(bus, addr, val, 4); break;
     default:
         bus_write8(bus, addr,     (uint8_t)( val        & 0xFF));
         bus_write8(bus, addr + 1, (uint8_t)((val >> 8)  & 0xFF));

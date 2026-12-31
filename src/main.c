@@ -3,6 +3,186 @@
 #include <assert.h>
 #include "gba_bus.h"
 #include "gba_cpu.h"
+#include "gba_ppu.h"
+#include "gba_memory.h"
+
+static void write_ppm(const char *path, const uint16_t *fb, int w, int h) {
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror("fopen"); return; }
+    fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; i++) {
+        uint16_t c = fb[i];
+        fputc((int)((c >>  0) & 0x1Fu) << 3, f);   /* R: bits 0-4  */
+        fputc((int)((c >>  5) & 0x1Fu) << 3, f);   /* G: bits 5-9  */
+        fputc((int)((c >> 10) & 0x1Fu) << 3, f);   /* B: bits 10-14 */
+    }
+    fclose(f);
+}
+
+static void test_ppu_vcount_progress(void) {
+    GbaBus *bus = bus_create();
+    GbaPpu *ppu = ppu_create();
+    assert(bus && ppu);
+
+    assert(bus_read16(bus, GBA_IO_REG(GBA_REG_VCOUNT)) == 0u);
+
+    ppu_tick(ppu, bus, 1232u * 5u);
+    uint16_t vc = bus_read16(bus, GBA_IO_REG(GBA_REG_VCOUNT));
+    printf("VCOUNT after 5 lines: %u (expect 5)\n", vc);
+    assert(vc == 5u);
+
+    ppu_tick(ppu, bus, 1232u * 155u);   /* 5 → 160 = VBlank starts */
+    uint16_t ds = bus_read16(bus, GBA_IO_REG(GBA_REG_DISPSTAT));
+    printf("DISPSTAT at VBlank: 0x%04X (expect bit 0 set)\n", ds);
+    assert((ds & 1u) == 1u);
+
+    ppu_tick(ppu, bus, 1232u * 68u);    /* 160 → 228 → 0 */
+    vc = bus_read16(bus, GBA_IO_REG(GBA_REG_VCOUNT));
+    ds = bus_read16(bus, GBA_IO_REG(GBA_REG_DISPSTAT));
+    printf("After wrap: VCOUNT=%u (expect 0), DISPSTAT=0x%04X (expect bit 0 clear)\n",
+           vc, ds);
+    assert(vc == 0u);
+    assert((ds & 1u) == 0u);
+
+    ppu_destroy(ppu);
+    bus_destroy(bus);
+}
+
+static void test_gba_run_frame(void) {
+    /* ROM: infinite loop (B .). CPU spins while PPU ticks through the frame. */
+    static const uint32_t rom[] = {
+        0xEAFFFFFEu,   /* B . */
+    };
+
+    GbaBus *bus = bus_create();
+    GbaPpu *ppu = ppu_create();
+    assert(bus && ppu);
+
+    assert(bus_load_rom(bus, (const uint8_t *)rom, sizeof(rom)) == 0);
+    GbaCpu *cpu = cpu_create(bus);
+    assert(cpu);
+
+    /* Mode 3 red fill so the render produces something checkable */
+    bus_write16(bus, GBA_IO_REG(GBA_REG_DISPCNT), 0x0403u);
+    for (int i = 0; i < GBA_SCREEN_W * GBA_SCREEN_H; i++)
+        bus_write16(bus, GBA_VRAM_BASE + (uint32_t)i * 2u, 0x001Fu);
+
+    gba_run_frame(cpu, bus, ppu);
+
+    const uint16_t *fb = ppu_framebuffer(ppu);
+    uint16_t vc = bus_read16(bus, GBA_IO_REG(GBA_REG_VCOUNT));
+    printf("gba_run_frame: fb[0]=0x%04X (expect 0x001F), VCOUNT=%u (expect 0)\n",
+           fb[0], vc);
+    assert(fb[0] == 0x001Fu);
+    assert(vc == 0u);   /* ended back at start of next frame */
+
+    cpu_destroy(cpu);
+    ppu_destroy(ppu);
+    bus_destroy(bus);
+}
+
+static void test_ppu_mode0_scroll(void) {
+    GbaBus *bus = bus_create();
+    GbaPpu *ppu = ppu_create();
+    assert(bus && ppu);
+
+    /* Tiles: tile 0 = red (0x11), tile 1 = green (0x22) */
+    for (int i = 0; i < 16; i++) {
+        bus_write16(bus, GBA_VRAM_BASE + (uint32_t)i * 2u,       0x1111u);
+        bus_write16(bus, GBA_VRAM_BASE + (uint32_t)i * 2u + 32u, 0x2222u);
+    }
+    bus_write16(bus, GBA_PALETTE_BASE + 2u, 0x001Fu);   /* red   */
+    bus_write16(bus, GBA_PALETTE_BASE + 4u, 0x03E0u);   /* green */
+
+    uint32_t map = 0x06008000u;
+    /* Full row of tile 1 across the top, so scrolling shifts green in */
+    for (int tx = 0; tx < 32; tx++)
+        bus_write16(bus, map + (uint32_t)tx * 2u, 0x0001u);
+    /* Second row all tile 0 (red) */
+    for (int tx = 0; tx < 32; tx++)
+        bus_write16(bus, map + (32u + (uint32_t)tx) * 2u, 0x0000u);
+
+    bus_write16(bus, GBA_IO_REG(GBA_REG_DISPCNT), 0x0100u);
+    bus_write16(bus, GBA_IO_REG(GBA_REG_BG0CNT),  0x1000u);
+
+    /* Scroll down by 8 → row 1 (red) shows at the top of the screen */
+    bus_write16(bus, GBA_IO_REG(GBA_REG_BG0VOFS), 8u);
+
+    ppu_render_frame(ppu, bus);
+
+    const uint16_t *fb = ppu_framebuffer(ppu);
+    printf("PPU mode0 scroll: fb[0,0]=0x%04X (expect 0x001F red)\n", fb[0]);
+    assert(fb[0] == 0x001Fu);
+
+    ppu_destroy(ppu);
+    bus_destroy(bus);
+}
+
+static void test_ppu_mode0(void) {
+    GbaBus *bus = bus_create();
+    GbaPpu *ppu = ppu_create();
+    assert(bus && ppu);
+
+    /* Tile 0 = solid palette index 1 (0x11 per byte)
+     * Tile 1 = solid palette index 2 (0x22 per byte)
+     * VRAM ignores 8-bit writes — must use 16-bit. */
+    for (int i = 0; i < 16; i++) {
+        bus_write16(bus, GBA_VRAM_BASE + (uint32_t)i * 2u,       0x1111u);
+        bus_write16(bus, GBA_VRAM_BASE + (uint32_t)i * 2u + 32u, 0x2222u);
+    }
+
+    bus_write16(bus, GBA_PALETTE_BASE + 0u, 0x0000u);
+    bus_write16(bus, GBA_PALETTE_BASE + 2u, 0x001Fu);   /* red   */
+    bus_write16(bus, GBA_PALETTE_BASE + 4u, 0x03E0u);   /* green */
+
+    uint32_t map = 0x06008000u;
+    bus_write16(bus, map + 0u, 0x0000u);   /* tile 0, no flip, bank 0 */
+    bus_write16(bus, map + 2u, 0x0001u);   /* tile 1, no flip, bank 0 */
+
+    bus_write16(bus, GBA_IO_REG(GBA_REG_DISPCNT), 0x0100u);   /* mode 0, BG0 on */
+    bus_write16(bus, GBA_IO_REG(GBA_REG_BG0CNT),  0x1000u);   /* map base 16 */
+
+    ppu_render_frame(ppu, bus);
+
+    const uint16_t *fb = ppu_framebuffer(ppu);
+    printf("PPU mode0: fb[0,0]=0x%04X (expect 0x001F), fb[8,0]=0x%04X (expect 0x03E0)\n",
+           fb[0], fb[8]);
+    assert(fb[0] == 0x001Fu);
+    assert(fb[8] == 0x03E0u);
+
+    write_ppm("test_mode0.ppm", fb, GBA_SCREEN_W, GBA_SCREEN_H);
+
+    ppu_destroy(ppu);
+    bus_destroy(bus);
+}
+
+static void test_ppu_mode3(void) {
+    GbaBus *bus = bus_create();
+    assert(bus != NULL);
+    GbaPpu *ppu = ppu_create();
+    assert(ppu != NULL);
+
+    /* DISPCNT: mode 3, BG2 enable */
+    bus_write16(bus, GBA_IO_REG(GBA_REG_DISPCNT), 0x0403);
+
+    /* Fill VRAM with red (BGR555 0x001F = pure red) */
+    for (int i = 0; i < GBA_SCREEN_W * GBA_SCREEN_H; i++) {
+        bus_write16(bus, GBA_VRAM_BASE + (uint32_t)i * 2u, 0x001F);
+    }
+
+    ppu_render_frame(ppu, bus);
+
+    const uint16_t *fb = ppu_framebuffer(ppu);
+    printf("PPU mode3: fb[0]=0x%04X (expect 0x001F), fb[last]=0x%04X (expect 0x001F)\n",
+           fb[0], fb[GBA_SCREEN_W * GBA_SCREEN_H - 1]);
+    assert(fb[0] == 0x001Fu);
+    assert(fb[GBA_SCREEN_W * GBA_SCREEN_H - 1] == 0x001Fu);
+
+    write_ppm("test_mode3.ppm", fb, GBA_SCREEN_W, GBA_SCREEN_H);
+
+    ppu_destroy(ppu);
+    bus_destroy(bus);
+}
 
 static void test_halfword(void) 
 {
@@ -297,6 +477,13 @@ int main(void) {
     test_thumb_mov_cmp();
     test_thumb_branch();
     test_halfword();
+
+    test_ppu_mode3();
+    test_ppu_mode0();
+    test_ppu_mode0_scroll();
+    test_ppu_vcount_progress();
+    test_gba_run_frame();
+    
     printf("all tests passed\n");
     return 0;
 }

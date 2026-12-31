@@ -39,6 +39,8 @@
 #define GBA_REG_BG1CNT       0x000Au
 #define GBA_REG_BG2CNT       0x000Cu
 #define GBA_REG_BG3CNT       0x000Eu
+#define GBA_REG_BG0HOFS      0x0010u
+#define GBA_REG_BG0VOFS      0x0012u
 #define GBA_REG_KEYINPUT     0x0130u
 #define GBA_REG_KEYCNT       0x0132u
 #define GBA_REG_IE           0x0200u

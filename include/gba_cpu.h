@@ -12,6 +12,7 @@ void    cpu_reset(GbaCpu *cpu);
 void    cpu_step(GbaCpu *cpu);
 
 /* For testing : Delete after */
+int cpu_is_thumb(const GbaCpu *cpu);
 /*
 uint32_t barrel_shift(uint32_t value, ShiftType_e type, uint32_t amount,
                             int is_immediate, int old_carry, int *carry_out);

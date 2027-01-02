@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdio.h>
 #include "gba_cpu.h"
 #include "platform.h"
 
@@ -70,6 +71,8 @@ struct GbaCpu {
     uint8_t  thumb;     /* 0 = ARM, 1 = Thumb */
     uint64_t cycles;
 };
+
+int cpu_is_thumb(const GbaCpu *cpu) { return cpu->thumb; }
 
 GbaCpu *cpu_create(GbaBus *bus) 
 {
@@ -557,6 +560,8 @@ static void exec_swi(GbaCpu *cpu, uint32_t instr)
         swi_cpufastset(cpu);        
         break;
     default:
+        fprintf(stderr, "unimplemented SWI 0x%02X at PC=0x%08X (thumb=%d)\n",
+            num, cpu->reg[15] - (cpu->thumb ? 2u : 4u), cpu->thumb);
         cpu->reg[15] -= cpu->thumb ? 2u : 4u;   /* halt on unknown SWI */
         break;
     }    

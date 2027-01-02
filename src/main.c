@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <assert.h>
+#include <stdlib.h>
 #include "gba_bus.h"
 #include "gba_cpu.h"
 #include "gba_ppu.h"
@@ -559,7 +560,110 @@ static void test_bx_stay_arm(void) {
     bus_destroy(bus);
 }
 
-int main(void) {
+/* 24-bit BMP: 54-byte header + BGR rows, bottom-up (BMP rows are reversed) */
+static void write_bmp(const char *path, const uint16_t *fb, int w, int h) {
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror("fopen"); return; }
+
+    uint32_t row_size = (uint32_t)((w * 3 + 3) & ~3);   /* pad to 4 bytes */
+    uint32_t pixel_size = row_size * (uint32_t)h;
+    uint32_t file_size = 54u + pixel_size;
+
+    /* File header (14 bytes) */
+    uint8_t hdr[54] = {0};
+    hdr[0] = 'B'; hdr[1] = 'M';
+    hdr[2] = (uint8_t)(file_size      ); hdr[3] = (uint8_t)(file_size >>  8);
+    hdr[4] = (uint8_t)(file_size >> 16); hdr[5] = (uint8_t)(file_size >> 24);
+    hdr[10] = 54;   /* offset to pixel data */
+
+    /* Info header (40 bytes) */
+    hdr[14] = 40;
+    hdr[18] = (uint8_t)(w      ); hdr[19] = (uint8_t)(w >>  8);
+    hdr[20] = (uint8_t)(w >> 16); hdr[21] = (uint8_t)(w >> 24);
+    hdr[22] = (uint8_t)(h      ); hdr[23] = (uint8_t)(h >>  8);
+    hdr[24] = (uint8_t)(h >> 16); hdr[25] = (uint8_t)(h >> 24);
+    hdr[26] = 1;    /* planes */
+    hdr[28] = 24;   /* bits per pixel */
+
+    fwrite(hdr, 1, 54, f);
+
+    /* Pixel rows, bottom-up */
+    for (int y = h - 1; y >= 0; y--) {
+        uint32_t pad = row_size - (uint32_t)(w * 3);
+        for (int x = 0; x < w; x++) {
+            uint16_t c = fb[y * w + x];
+            uint8_t r = (uint8_t)(((c >>  0) & 0x1F) << 3);
+            uint8_t g = (uint8_t)(((c >>  5) & 0x1F) << 3);
+            uint8_t b = (uint8_t)(((c >> 10) & 0x1F) << 3);
+            fputc(b, f); fputc(g, f); fputc(r, f);   /* BMP is BGR */
+        }
+        for (uint32_t i = 0; i < pad; i++) fputc(0, f);
+    }
+    fclose(f);
+}
+
+static int run_rom(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror("fopen"); return 1; }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *rom = (uint8_t *)malloc((size_t)size);
+    fread(rom, 1, (size_t)size, f);
+    fclose(f);
+
+    /* --- ROM sanity check --- */
+    printf("ROM loaded: %ld bytes\n", size);
+    printf("  first word (should be ARM branch): 0x%08X\n",
+           (unsigned)(rom[0] | (rom[1]<<8) | (rom[2]<<16) | (rom[3]<<24)));
+    printf("  title: %.12s\n", (const char *)(rom + 0xA0));
+
+    GbaBus *bus = bus_create();
+    GbaPpu *ppu = ppu_create();
+    bus_load_rom(bus, rom, (uint32_t)size);
+    GbaCpu *cpu = cpu_create(bus);
+    free(rom);
+
+    for (int frame = 0; frame < 60; frame++) {
+        gba_run_frame(cpu, bus, ppu);
+        char name[64];
+        if (frame % 10 == 0 || frame == 59) {
+        printf("frame %2d: PC=0x%08X DISPCNT=0x%04X mode=%u\n",
+               frame, cpu_get_reg(cpu, 15),
+               bus_read16(bus, GBA_IO_REG(GBA_REG_DISPCNT)),
+               bus_read16(bus, GBA_IO_REG(GBA_REG_DISPCNT)) & 7u);
+        }
+        snprintf(name, sizeof(name), "frame_%04d.bmp", frame);
+        write_bmp(name, ppu_framebuffer(ppu), GBA_SCREEN_W, GBA_SCREEN_H);
+    }
+
+    printf("\nCPU state after 60 frames:\n");
+    printf("  PC  = 0x%08X  (thumb=%d)\n",
+            cpu_get_reg(cpu, 15), cpu_is_thumb(cpu));
+    printf("  R0  = 0x%08X  R1  = 0x%08X\n",
+            cpu_get_reg(cpu, 0), cpu_get_reg(cpu, 1));
+    printf("  R2  = 0x%08X  R3  = 0x%08X\n",
+            cpu_get_reg(cpu, 2), cpu_get_reg(cpu, 3));
+    printf("  SP  = 0x%08X  LR  = 0x%08X\n",
+            cpu_get_reg(cpu, 13), cpu_get_reg(cpu, 14));
+    printf("  DISPCNT = 0x%04X (mode=%u)\n",
+            bus_read16(bus, GBA_IO_REG(GBA_REG_DISPCNT)),
+            bus_read16(bus, GBA_IO_REG(GBA_REG_DISPCNT)) & 7u);
+
+    printf("rendered 60 frames\n");
+    cpu_destroy(cpu);
+    ppu_destroy(ppu);
+    bus_destroy(bus);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if(argc > 1)
+    {
+        return run_rom(argv[1]);
+    }
+
     test_mov_b();
     test_ldr_str();
     test_mul();
